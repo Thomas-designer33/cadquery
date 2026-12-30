@@ -37,7 +37,12 @@ from OCP.Quantity import (
     Quantity_TOC_RGB,
 )
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
-from OCP.collections import List_TopoDS_Shape as TopTools_ListOfShape
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+from OCP.collections import (
+    List_TopoDS_Shape as TopTools_ListOfShape,
+    Map_TopoDS_Shape_TopTools_ShapeMapHasher as TopTools_MapOfShape,
+)
+from OCP.TopExp import TopExp
 from OCP.BOPAlgo import BOPAlgo_GlueEnum, BOPAlgo_Builder
 from OCP.TopoDS import TopoDS_Shape
 from OCP.gp import gp_EulerSequence
@@ -467,10 +472,39 @@ def toCAF(
     ltool = XCAFDoc_DocumentTool.LayerTool_s(doc.Main())
     mtool = XCAFDoc_DocumentTool.MaterialTool_s(doc.Main())
 
-    # used to store labels with unique part-color combinations
-    unique_objs: Dict[Tuple[Color | None, AssemblyObjects], TDF_Label] = {}
-    # used to cache unique, possibly meshed, compounds; allows to avoid redundant meshing operations if same object is referenced multiple times in an assy
+    # A definition owns its material and subshape attributes. Only the
+    # occurrence name and placement may vary between references to it.
+    RGBA = Tuple[float, float, float, float]
+    unique_objs: Dict[
+        Tuple[
+            AssemblyObjects,
+            RGBA | None,
+            Tuple[str, str, float, str] | None,
+            frozenset[Tuple[Shape, str]] | None,
+            frozenset[Tuple[Shape, RGBA]] | None,
+            frozenset[Tuple[Shape, str]] | None,
+        ],
+        TDF_Label,
+    ] = {}
+    # Mesh each object only once, even when it needs several definitions.
     compounds: Dict[AssemblyObjects, Compound] = {}
+
+    # STEP attaches attributes to transferred topology. Even independent
+    # compounds can share faces, whereas mesh exports can reuse their vertices.
+    registered_shapes = None
+    if (
+        coloredSTEP
+        and not mesh
+        and any(
+            part.color
+            or part.material
+            or part._subshape_names
+            or part._subshape_colors
+            or part._subshape_layers
+            for _, part in assy.traverse()
+        )
+    ):
+        registered_shapes = TopTools_MapOfShape()
 
     def _toCAF(el: AssemblyProtocol, ancestor: TDF_Label | None) -> TDF_Label:
 
@@ -487,26 +521,53 @@ def toCAF(
 
         # add a leaf with the actual part if needed
         if el.obj:
-            # get/register unique parts referenced in the assy
-            key0 = (current_color, el.obj)  # (color, shape)
-            key1 = el.obj  # shape
+            subshape_names = el._subshape_names
+            subshape_colors = el._subshape_colors
+            subshape_layers = el._subshape_layers
+            key = (
+                el.obj,
+                current_color.toTuple() if current_color else None,
+                current_material.toTuple() if current_material else None,
+                frozenset(subshape_names.items()) if subshape_names else None,
+                frozenset((k, v.toTuple()) for k, v in subshape_colors.items())
+                if subshape_colors
+                else None,
+                frozenset(subshape_layers.items()) if subshape_layers else None,
+            )
 
-            if key0 in unique_objs:
-                lab = unique_objs[key0]
+            cached = unique_objs.get(key)
+            if cached is not None:
+                lab = cached
             else:
                 lab = tool.NewShape()
-                if key1 in compounds:
-                    compound = compounds[key1].copy(mesh)
+                needs_copy = el.obj in compounds
+                if needs_copy:
+                    compound = compounds[el.obj]
                 else:
                     compound = Compound.makeCompound(el.shapes)
                     if mesh:
                         compound.mesh(tolerance, angularTolerance)
+                    compounds[el.obj] = compound
 
-                    compounds[key1] = compound
+                    if registered_shapes is not None:
+                        topology = TopTools_MapOfShape()
+                        TopExp.MapShapes_s(compound.wrapped, topology)
+                        needs_copy = topology.HasIntersection(registered_shapes)
+                        if not needs_copy:
+                            registered_shapes.Unite(topology)
+
+                copier = None
+                if needs_copy and mesh:
+                    # A new definition can reuse the triangulated children.
+                    compound = Compound.makeCompound(el.shapes)
+                elif needs_copy:
+                    # Keep the copy history to attach tags to the matching copies.
+                    copier = BRepBuilderAPI_Copy(compound.wrapped)
+                    compound = Compound(copier.Shape())
 
                 tool.SetShape(lab, compound.wrapped)
                 setName(lab, f"{el.name}_part" if el.children else el.name, tool)
-                unique_objs[key0] = lab
+                unique_objs[key] = lab
 
                 # handle colors when exporting to STEP
                 if coloredSTEP and current_color:
@@ -516,38 +577,43 @@ def toCAF(
                 if current_material:
                     setMaterial(lab, current_material, mtool)
 
-            # handle subshape names/colors/layers
-            subshape_colors = el._subshape_colors
-            subshape_names = el._subshape_names
-            subshape_layers = el._subshape_layers
+                for k in (
+                    subshape_colors.keys()
+                    | subshape_names.keys()
+                    | subshape_layers.keys()
+                ):
 
-            for k in (
-                subshape_colors.keys() | subshape_names.keys() | subshape_layers.keys()
-            ):
-
-                subshape_label = tool.AddSubShape(lab, k.wrapped)
-
-                # Sanity check, this is in principle enforced when calling addSubshape
-                assert not subshape_label.IsNull(), "Invalid subshape"
-
-                # Set the name
-                if k in subshape_names:
-                    TDataStd_Name.Set_s(
-                        subshape_label, TCollection_ExtendedString(subshape_names[k]),
+                    shape = (
+                        copier.ModifiedShape(k.wrapped)
+                        if copier is not None
+                        else k.wrapped
                     )
+                    subshape_label = tool.AddSubShape(lab, shape)
 
-                # Set the individual subshape color
-                if k in subshape_colors:
-                    ctool.SetColor(
-                        subshape_label, subshape_colors[k].wrapped, XCAFDoc_ColorGen,
-                    )
+                    # Sanity check, this is in principle enforced when calling addSubshape
+                    assert not subshape_label.IsNull(), "Invalid subshape"
 
-                # Also add a layer to hold the subshape label data
-                if k in subshape_layers:
-                    layer_label = ltool.AddLayer(
-                        TCollection_ExtendedString(subshape_layers[k])
-                    )
-                    ltool.SetLayer(subshape_label, layer_label)
+                    # Set the name
+                    if k in subshape_names:
+                        TDataStd_Name.Set_s(
+                            subshape_label,
+                            TCollection_ExtendedString(subshape_names[k], True),
+                        )
+
+                    # Set the individual subshape color
+                    if k in subshape_colors:
+                        ctool.SetColor(
+                            subshape_label,
+                            subshape_colors[k].wrapped,
+                            XCAFDoc_ColorGen,
+                        )
+
+                    # Also add a layer to hold the subshape label data
+                    if k in subshape_layers:
+                        layer_label = ltool.AddLayer(
+                            TCollection_ExtendedString(subshape_layers[k])
+                        )
+                        ltool.SetLayer(subshape_label, layer_label)
 
             if el.children:
                 lab = tool.AddComponent(subassy, lab, TopLoc_Location())

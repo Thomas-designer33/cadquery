@@ -1,5 +1,6 @@
 import pytest
 import os
+import json
 from itertools import product
 from math import degrees
 import copy
@@ -46,6 +47,7 @@ from OCP.XCAFApp import XCAFApp_Application
 from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.TDF import TDF_ChildIterator
+from OCP.collections import Sequence_TDF_Label
 from OCP.Quantity import Quantity_ColorRGBA, Quantity_TOC_sRGB, Quantity_NameOfColor
 from OCP.TopAbs import TopAbs_ShapeEnum
 
@@ -2436,6 +2438,125 @@ def test_order_of_transform():
     m1, m2 = assy2.toCompound().Solids()
 
     assert (m1.Center() - m2.Center()).Length == approx(0)
+
+
+@pytest.mark.parametrize("kind", ["step", "xml", "xbf"])
+def test_repeated_part_attributes(tmp_path, kind):
+    """Changing one definition attribute must not affect other instances."""
+
+    part = box(1, 2, 3)
+    face = part.face(">Z")
+    assy = cq.Assembly(name="fixture")
+    variants = [
+        ("copper", "pad", "cold", "red"),
+        ("steel", "pad", "cold", "red"),
+        ("copper", "grip", "cold", "red"),
+        ("copper", "pad", "hot", "red"),
+        ("copper", "pad", "cold", "blue"),
+    ]
+    for i, (material, name, layer, color) in enumerate(variants):
+        assy.add(
+            part,
+            name=f"part{i}",
+            loc=Location(x=5 * i),
+            material=cq.Material(material, description="Metal"),
+        )
+        assy[f"part{i}"].addSubshape(face, name, cq.Color(color), layer)
+
+    path = str(tmp_path / f"fixture.{kind}")
+    assy.export(path)
+    loaded = cq.Assembly.load(path)
+
+    for i, (material, name, layer, color) in enumerate(variants):
+        instance = loaded[f"part{i}"]
+        assert instance.material.name == material
+        assert instance.loc.toTuple()[0] == approx((5 * i, 0, 0))
+        tagged = instance[name]
+        assert instance._subshape_layers[tagged] == layer
+        assert instance._subshape_colors[tagged].toTuple() == approx(
+            cq.Color(color).toTuple()
+        )
+
+
+@pytest.mark.parametrize("wrapper", ["same", "workplane", "compound"])
+def test_repeated_part_geometry_names(tmp_path, wrapper):
+    """Name the geometry of each copied face in the transferred STEP model."""
+
+    part = cq.Workplane().box(1, 2, 3)
+    face = part.faces(">Z").val()
+    assy = cq.Assembly().add(cq.Assembly(name="holder"))
+    holder = assy["holder"]
+    holder.add(part, name="left", color=cq.Color("red"))
+    if wrapper == "compound":
+        other = cq.Compound.makeCompound(part.vals())
+    elif wrapper == "workplane":
+        other = part.newObject(part.vals())
+    else:
+        other = part
+    holder.add(other, name="right", color=cq.Color("blue"), loc=Location(x=5))
+    holder.left.addSubshape(face, "left_pad", layer="left")
+    holder.right.addSubshape(face, "right_café", layer="right")
+
+    path = tmp_path / "pads.step"
+    assy.export(str(path), name_geometries=True)
+    step = path.read_text(encoding="utf-8")
+    loaded = cq.Assembly.load(str(path))
+
+    for side, name in (("left", "left_pad"), ("right", "right_café")):
+        instance = loaded["holder"][side]
+        assert instance._subshape_layers[instance[name]] == side
+        assert f"ADVANCED_FACE('{name}'" in step
+        assert f"PLANE('{name}'" in step
+
+
+def test_repeated_part_mesh(tmp_path):
+    """glTF instances can share vertex data and still have distinct face colors."""
+
+    part = box(1, 2, 3)
+    assy = cq.Assembly()
+    for i, color in enumerate(("red", "blue")):
+        assy.add(part, name=color, loc=Location(x=5 * i))
+        assy[color].addSubshape(part.face(">Z"), color=cq.Color(color))
+
+    path = tmp_path / "parts.gltf"
+    assy.export(str(path))
+    data = json.loads(path.read_text())
+    positions = []
+    for node in data["nodes"]:
+        if "mesh" in node:
+            faces = data["meshes"][node["mesh"]]["primitives"]
+            positions.append([f["attributes"]["POSITION"] for f in faces])
+            painted = [f["material"] for f in faces if "material" in f]
+            assert len(painted) == 1
+            pbr = data["materials"][painted[0]]["pbrMetallicRoughness"]
+            assert pbr["baseColorFactor"] == approx(cq.Color(node["name"]).toTuple())
+    assert len(positions) == 2
+    assert positions[0] == positions[1]
+
+
+def test_repeated_part_reuses_equal_definitions():
+    """Equivalent parts share a definition regardless of placement and name."""
+
+    part = box(1, 2, 3)
+    assy = cq.Assembly()
+    for i in range(2):
+        assy.add(
+            part, name=f"part{i}", loc=Location(x=5 * i), material=cq.Material("steel")
+        )
+        assy[f"part{i}"].addSubshape(part.face(">Z"), "pad", cq.Color("red"), "hot")
+
+    _, doc = toCAF(assy)
+    tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    labels = Sequence_TDF_Label()
+    tool.GetShapes(labels)
+    definitions = [label for label in labels if tool.IsSimpleShape_s(label)]
+    assert len(definitions) == 1
+
+    faces = Sequence_TDF_Label()
+    tool.GetSubShapes_s(definitions[0], faces)
+    layers = Sequence_TDF_Label()
+    XCAFDoc_DocumentTool.LayerTool_s(doc.Main()).GetLayers(faces.Value(1), layers)
+    assert layers.Length() == 1
 
 
 def test_step_export_filesize(tmpdir):

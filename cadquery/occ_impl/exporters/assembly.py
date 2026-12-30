@@ -3,7 +3,7 @@ import uuid
 
 from tempfile import TemporaryDirectory
 from shutil import make_archive
-from typing import Optional
+from typing import Iterator, Optional
 
 from vtkmodules.vtkIOExport import vtkJSONSceneExporter, vtkVRMLExporter
 from vtkmodules.vtkRenderingCore import vtkRenderWindow
@@ -19,6 +19,7 @@ from OCP.StepShape import (
 from OCP.StepGeom import StepGeom_TrimmedCurve
 from OCP.IFSelect import IFSelect_ReturnStatus
 from OCP.TDF import TDF_Label
+from OCP.TopoDS import TopoDS_Shape
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDocStd import TDocStd_Document
 from OCP.XCAFApp import XCAFApp_Application
@@ -41,6 +42,7 @@ from OCP.TCollection import (
 from OCP.PCDM import PCDM_StoreStatus
 from OCP.RWGltf import RWGltf_CafWriter
 from OCP.collections import (
+    Sequence_TDF_Label as TDF_LabelSequence,
     IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString as TColStd_IndexedDataMapOfStringString,
 )
 from OCP.Message import Message_ProgressRange
@@ -55,6 +57,31 @@ from ...types import UnitLiterals, STEPExportModeLiterals
 class ExportModes:
     DEFAULT = "default"
     FUSED = "fused"
+
+
+def _named_subshapes(
+    doc: TDocStd_Document, assy: AssemblyProtocol, mode: STEPExportModeLiterals
+) -> Iterator[tuple[TopoDS_Shape, str]]:
+    """Yield shapes and names for geometric entities in the STEP transfer."""
+
+    if mode == "fused":
+        for child in assy.objects.values():
+            for subshape, name in child._subshape_names.items():
+                yield subshape.wrapped, name
+        return
+
+    # A part definition may contain copies of the original assembly shapes.
+    tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    definitions = TDF_LabelSequence()
+    tool.GetShapes(definitions)
+    for definition in definitions:
+        labels = TDF_LabelSequence()
+        tool.GetSubShapes_s(definition, labels)
+        for label in labels:
+            if label.IsAttribute(TDataStd_Name.GetID_s()):
+                attr = TDataStd_Name()
+                label.FindAttribute(TDataStd_Name.GetID_s(), attr)
+                yield tool.GetShape_s(label), attr.Get().ToExtString()
 
 
 def exportAssembly(
@@ -130,34 +157,28 @@ def exportAssembly(
     if name_geometries:
         finder = session.TransferWriter().FinderProcess()
 
-        # iterate over all named subshapes
-        for child in assy.objects.values():
-            for subshape, name in child._subshape_names.items():
-                # find the topological STEP entity
-                entity = STEPConstruct.FindEntity_s(finder, subshape.wrapped)
+        for subshape, name in _named_subshapes(doc, assy, mode):
+            # find the topological STEP entity
+            entity = STEPConstruct.FindEntity_s(finder, subshape)
 
-                occ_name = TCollection_HAsciiString(name)
+            occ_name = TCollection_HAsciiString(name)
 
-                # rename the underlying geometric entities
-                if isinstance(entity, StepShape_AdvancedFace):
-                    entity.FaceGeometry().SetName(occ_name)
+            # rename the underlying geometric entities
+            if isinstance(entity, StepShape_AdvancedFace):
+                entity.FaceGeometry().SetName(occ_name)
 
-                elif isinstance(
-                    entity, StepShape_GeometricCurveSet
-                ):  # pragma: no branch
-                    for i in range(entity.NbElements()):
-                        el = entity.ElementsValue(i + 1)
-                        case = el.CaseNumber()
+            elif isinstance(entity, StepShape_GeometricCurveSet):  # pragma: no branch
+                for i in range(entity.NbElements()):
+                    el = entity.ElementsValue(i + 1)
+                    case = el.CaseNumber()
 
-                        if case == 2:  # pragma: no branch
-                            crv = el.Curve()
-                            crv.SetName(occ_name)
+                    if case == 2:  # pragma: no branch
+                        crv = el.Curve()
+                        crv.SetName(occ_name)
 
-                            # trimmed curves also have a basis curve
-                            if isinstance(
-                                crv, StepGeom_TrimmedCurve
-                            ):  # pragma: no branch
-                                crv.BasisCurve().SetName(occ_name)
+                        # trimmed curves also have a basis curve
+                        if isinstance(crv, StepGeom_TrimmedCurve):  # pragma: no branch
+                            crv.BasisCurve().SetName(occ_name)
 
     status = writer.Write(path)
 
